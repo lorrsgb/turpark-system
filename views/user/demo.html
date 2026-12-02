@@ -259,12 +259,35 @@ async function fetchRealTimeData() {
     try {
         const response = await fetch('/api/spots'); 
         if (!response.ok) throw new Error("Network error");
+        // The server sets this header when the database is unreachable and it
+        // had to fall back to an empty list instead of failing the page.
+        const liveDataUnavailable = response.headers.get('X-Data-Availability') === 'unavailable';
         currentSpotsData = await response.json(); 
+        updateDataAvailabilityBanner(liveDataUnavailable);
         
         updateMapView(locationSelect.value);
         updateDashboardCounts(); 
     } catch (error) {
         console.error("Error fetching data:", error);
+        updateDataAvailabilityBanner(true);
+    }
+}
+
+// Shows/hides a small notice when live parking data cannot be loaded.
+function updateDataAvailabilityBanner(unavailable) {
+    let banner = document.getElementById('data-status-banner');
+
+    if (!unavailable) {
+        if (banner) banner.remove();
+        return;
+    }
+
+    if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'data-status-banner';
+        banner.textContent = 'Live parking data is temporarily unavailable. Please try again later.';
+        banner.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9999;background:#b91c1c;color:#fff;font:14px Poppins,Arial,sans-serif;text-align:center;padding:8px;';
+        document.body.prepend(banner);
     }
 }
 

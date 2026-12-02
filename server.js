@@ -37,31 +37,102 @@ app.use(express.static(path.join(__dirname, 'public')));
 // ==========================================
 // 2. DATABASE CONNECTION
 // ==========================================
-const pool = new Pool({
-    user: process.env.DB_USER || 'postgres', 
-    host: process.env.DB_HOST || 'localhost',
-    database: process.env.DB_NAME || 'postgres', 
-    password: process.env.DB_PASSWORD || 'your_local_password_here', 
-    port: process.env.DB_PORT || 5432, 
-    ssl: process.env.DB_HOST ? { 
-        rejectUnauthorized: false
-    } : false
+// Supports the single connection string used by Vercel Postgres / Neon / Supabase
+// (DATABASE_URL, POSTGRES_URL, ...) as well as the individual DB_* / PG* variables.
+const connectionString = process.env.DATABASE_URL
+    || process.env.POSTGRES_URL
+    || process.env.POSTGRES_PRISMA_URL;
+
+const dbHost = process.env.DB_HOST || process.env.PGHOST;
+
+const poolConfig = connectionString
+    ? {
+        connectionString,
+        ssl: { rejectUnauthorized: false }
+    }
+    : {
+        user: process.env.DB_USER || process.env.PGUSER || 'postgres',
+        host: dbHost || 'localhost',
+        database: process.env.DB_NAME || process.env.PGDATABASE || 'postgres',
+        password: process.env.DB_PASSWORD || process.env.PGPASSWORD || 'your_local_password_here',
+        port: Number(process.env.DB_PORT || process.env.PGPORT || 5432),
+        ssl: dbHost ? { rejectUnauthorized: false } : false
+    };
+
+// Fail a connection attempt quickly instead of hanging the serverless function,
+// and keep only a couple of connections per instance (serverless friendly).
+poolConfig.connectionTimeoutMillis = Number(process.env.DB_CONNECT_TIMEOUT_MS || 5000);
+poolConfig.idleTimeoutMillis = 30000;
+poolConfig.max = Number(process.env.DB_POOL_MAX || 5);
+
+// PostgreSQL connection failures sometimes have an empty message (for example
+// ECONNREFUSED), so fall back to the error code to keep the logs readable.
+function dbErrorMessage(err) {
+    return (err && (err.message || err.code)) || String(err);
+}
+
+const pool = new Pool(poolConfig);
+
+// An idle-client error must never take the whole process down.
+pool.on('error', (err) => {
+    console.error('Unexpected PostgreSQL pool error:', dbErrorMessage(err));
 });
 
 pool.query('SELECT NOW()', (err, res) => {
-    if (err) console.error('Error connecting to PostgreSQL:', err);
+    if (err) console.error('Error connecting to PostgreSQL:', dbErrorMessage(err));
     else console.log('Connected to PostgreSQL Database!');
 });
 
+// --- SESSION STORE (RESILIENT) ---
+// If the database is temporarily unreachable, connect-pg-simple normally bubbles
+// the error up to Express, which turns every request into "Internal Server Error".
+// Swallow those store errors instead so public pages keep working (the visitor is
+// simply treated as logged out until the database is back).
+class ResilientPgStore extends pgSession {
+    get(sid, callback) {
+        super.get(sid, (err, sess) => {
+            if (err) {
+                console.error('Session read failed:', dbErrorMessage(err));
+                return callback(null, null);
+            }
+            callback(null, sess);
+        });
+    }
+
+    set(sid, sess, callback) {
+        super.set(sid, sess, (err) => {
+            if (err) console.error('Session write failed:', dbErrorMessage(err));
+            callback(null);
+        });
+    }
+
+    destroy(sid, callback) {
+        super.destroy(sid, (err) => {
+            if (err) console.error('Session destroy failed:', dbErrorMessage(err));
+            callback(null);
+        });
+    }
+
+    touch(sid, sess, callback) {
+        super.touch(sid, sess, (err) => {
+            if (err) console.error('Session touch failed:', dbErrorMessage(err));
+            callback(null);
+        });
+    }
+}
+
 // --- SESSION CONFIGURATION ---
 app.use(session({
-    store: new pgSession({
+    store: new ResilientPgStore({
         pool: pool, 
-        tableName: 'user_sessions' 
+        tableName: 'user_sessions',
+        createTableIfMissing: true
     }),
-    secret: 'tupark-secret-key', 
+    secret: process.env.SESSION_SECRET || 'tupark-secret-key', 
     resave: false,
-    saveUninitialized: true,
+    // Only create a session once there is something to remember (e.g. after login).
+    // This stops anonymous visitors from receiving a cookie they don't need.
+    saveUninitialized: false,
     rolling: true, 
     cookie: { 
         maxAge: 15 * 60 * 1000, 
@@ -85,9 +156,12 @@ passport.deserializeUser(async (username, done) => {
     try {
         const result = await pool.query('SELECT * FROM users WHERE username = $1', [username]);
         const user = result.rows[0];
-        done(null, user); 
+        done(null, user || false); // Unknown user counts as "logged out", not an error
     } catch (err) {
-        done(err, null);
+        // A database outage should log the admin out instead of crashing every page
+        // with an "Internal Server Error".
+        console.error('Session restore failed:', dbErrorMessage(err));
+        done(null, false);
     }
 });
 
@@ -220,8 +294,8 @@ app.post('/manual-login', async (req, res) => {
             return res.status(401).json({ success: false, message: 'Invalid Email or Password.' });
         }
     } catch (err) {
-        console.error("Manual Login Error:", err);
-        return res.status(500).json({ success: false, message: "System Error during login." });
+        console.error("Manual Login Error:", dbErrorMessage(err));
+        return res.status(503).json({ success: false, message: "Login is temporarily unavailable. Please try again later." });
     }
 });
 
@@ -403,8 +477,13 @@ app.get('/api/spots', async (req, res) => {
         `);
         res.json(result.rows);
     } catch (err) {
-        console.error("Error fetching spots:", err);
-        res.status(500).json({ message: "Server error fetching spots." });
+        console.error("Error fetching spots:", dbErrorMessage(err));
+        // Keep the public map usable while the database is unavailable instead of
+        // returning an error that shows up as "Internal Server Error" to visitors.
+        // The custom header lets the client show a "live data unavailable" notice.
+        res.set('Cache-Control', 'no-store');
+        res.set('X-Data-Availability', 'unavailable');
+        res.json([]);
     }
 });
 
@@ -531,6 +610,65 @@ app.delete('/api/admin/reports/:id', checkAuth, async (req, res) => {
 app.post('/api/hash-password', async (req, res) => {
     const hash = await bcrypt.hash(req.body.password, 10);
     res.json({ hashed: hash });
+});
+
+// --- HEALTH CHECK (use this to confirm the database is reachable) ---
+app.get('/api/health', async (req, res) => {
+    try {
+        await pool.query('SELECT 1');
+        res.json({ status: 'ok', database: 'connected' });
+    } catch (err) {
+        console.error('Health check failed:', dbErrorMessage(err));
+        res.status(503).json({
+            status: 'degraded',
+            database: 'unavailable',
+            message: 'The database cannot be reached. Check the Vercel environment variables and make sure the database is running (Supabase projects are paused after inactivity).'
+        });
+    }
+});
+
+// ==========================================
+// 10. FALLBACK HANDLERS (no default "Internal Server Error" page)
+// ==========================================
+app.use((req, res) => {
+    if (req.path.startsWith('/api/')) {
+        return res.status(404).json({ success: false, message: 'Not found.' });
+    }
+    res.status(404).send(`
+        <!DOCTYPE html>
+        <html lang="en"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Page not found - TUPark</title></head>
+        <body style="font-family:Poppins,Arial,sans-serif;text-align:center;padding:80px 20px;background:#0f172a;color:#e2e8f0;">
+            <h1 style="color:#38bdf8;">Page not found</h1>
+            <p>The page you are looking for does not exist.</p>
+            <p><a href="/" style="color:#38bdf8;">Back to TUPark</a></p>
+        </body></html>
+    `);
+});
+
+app.use((err, req, res, next) => {
+    console.error('Unhandled request error:', err);
+    if (res.headersSent) return next(err);
+
+    if (req.path.startsWith('/api/')) {
+        return res.status(500).json({
+            success: false,
+            message: 'The service is temporarily unavailable. Please try again later.'
+        });
+    }
+
+    res.status(500).send(`
+        <!DOCTYPE html>
+        <html lang="en"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Temporarily unavailable - TUPark</title></head>
+        <body style="font-family:Poppins,Arial,sans-serif;text-align:center;padding:80px 20px;background:#0f172a;color:#e2e8f0;">
+            <h1 style="color:#38bdf8;">TUPark is temporarily unavailable</h1>
+            <p>We could not load this page right now. Please refresh in a moment.</p>
+            <p><a href="/" style="color:#38bdf8;">Back to TUPark</a></p>
+        </body></html>
+    `);
 });
 
 // Export the app for Vercel/Render test
